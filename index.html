@@ -2038,6 +2038,9 @@ function buildMonthTrendCard(appointments, today){
   const inMonth = appointments.filter(a=> a.date && monthKey(a.date)===mk);
   const done = inMonth.filter(a=> a.status==='concluido' && a.date<=today);
   const upcoming = inMonth.filter(a=> a.status==='agendado' && a.date>=today);
+  // Agendamentos cuja data já passou e que não foram concluídos (ainda 'agendado'): pendentes de confirmação.
+  // Só entram na previsão do card; nunca geram lançamento no financeiro (syncApptRevenue só lança 'concluido').
+  const pendingConf = inMonth.filter(a=> a.status==='agendado' && a.date<today);
   const doneByDay = {}, upByDay = {};
   done.forEach(a=>{ const d=Number(a.date.slice(8,10)); doneByDay[d]=(doneByDay[d]||0)+1; });
   upcoming.forEach(a=>{ const d=Number(a.date.slice(8,10)); upByDay[d]=(upByDay[d]||0)+1; });
@@ -2056,13 +2059,15 @@ function buildMonthTrendCard(appointments, today){
   const priceOf = a => Number(a.price)||0;
   const revDone = done.reduce((t,a)=>t+priceOf(a),0);
   const revUp = upcoming.reduce((t,a)=>t+priceOf(a),0);
-  const revTotal = revDone+revUp;
-  const revDoneByDay = {}, revUpByDay = {};
+  const revPend = pendingConf.reduce((t,a)=>t+priceOf(a),0);
+  const revTotal = revDone+revPend+revUp;
+  const revDoneByDay = {}, revUpByDay = {}, revPendByDay = {};
+  pendingConf.forEach(a=>{ const d=Number(a.date.slice(8,10)); revPendByDay[d]=(revPendByDay[d]||0)+priceOf(a); });
   done.forEach(a=>{ const d=Number(a.date.slice(8,10)); revDoneByDay[d]=(revDoneByDay[d]||0)+priceOf(a); });
   upcoming.forEach(a=>{ const d=Number(a.date.slice(8,10)); revUpByDay[d]=(revUpByDay[d]||0)+priceOf(a); });
   const cum = []; let acc = 0, accToday = 0;
   for(let d=1; d<=daysInMonth; d++){
-    acc += (revDoneByDay[d]||0) + (revUpByDay[d]||0);
+    acc += (revDoneByDay[d]||0) + (revPendByDay[d]||0) + (revUpByDay[d]||0);
     cum.push(acc);
     if(d===todayNum) accToday = acc;
   }
@@ -2116,7 +2121,7 @@ function buildMonthTrendCard(appointments, today){
           </div>
           <div><div class="kpi-label">Faturamento previsto do mês</div>
             <div class="tnum" style="font-size:17px;font-weight:700;color:var(--ink);margin-top:4px;">${fmtMoney(revTotal)}</div>
-            <div class="muted tnum" style="font-size:12px;">${fmtMoney(revDone)} realizado + ${fmtMoney(revUp)} agendado</div>
+            <div class="muted tnum" style="font-size:12px;"><span style="color:var(--good);font-weight:600;">${fmtMoney(revDone)} realizado</span> + <span style="color:var(--bad);font-weight:800;" title="${pendingConf.length} agendamento(s) com data passada ainda não concluído(s)">${fmtMoney(revPend)} não confirmado</span> + <span style="color:#CA8A04;font-weight:700;">${fmtMoney(revUp)} agendado</span></div>
           </div>
         </div>
         <div style="margin-top:16px;">
