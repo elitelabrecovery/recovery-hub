@@ -2016,12 +2016,12 @@ const DOCS_CONFIG = {
   smallMax: 4*1024*1024 - 1,
   chunk: 320*1024*10   // blocos de 3,2 MB (múltiplo de 320 KiB)
 };
-const Docs = { index:null, indexAt:0, indexRoot:null, indexP:null, root:null, stack:[], items:[], search:'', searchMode:false,
+const Docs = { index:null, indexAt:0, indexRoot:null, indexP:null, indexDirty:false, idxTimer:null, root:null, stack:[], items:[], search:'', searchMode:false,
   sortKey:'name', sortDir:1, busy:false, seq:0, el:null, actionsEl:null, searchTimer:null };
 
 function docsIsAdmin(){ return typeof currentTeamUser!=='undefined' && currentTeamUser && currentTeamUser.role==='admin'; }
 function docsSleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
-function docsClearLocal(){ Docs.index = null; Docs.root = null; Docs.stack = []; Docs.items = []; }
+function docsClearLocal(){ try{ localStorage.removeItem('docsIdx1'); }catch(e){} Docs.index = null; Docs.root = null; Docs.stack = []; Docs.items = []; }
 
 async function docsApi(path, opts, attempt){
   opts = opts || {}; attempt = attempt || 0;
@@ -2031,13 +2031,13 @@ async function docsApi(path, opts, attempt){
   const headers = { Authorization:'Bearer '+token };
   let body;
   if(opts.body){ body = JSON.stringify(opts.body); headers['Content-Type'] = 'application/json'; }
-  if((opts.method||'GET')!=='GET'){ Docs.index = null; }
   let resp;
   try{ resp = await fetch(DOCS_CONFIG.apiBase + path, { method: opts.method || 'GET', headers: headers, body: body }); }
   catch(e){ const er = new Error('Não foi possível falar com o servidor de documentos. Verifique a internet.'); er.status = 0; throw er; }
   if((resp.status===429 || resp.status===503) && attempt<2){ await docsSleep(1500); return docsApi(path, opts, attempt+1); }
   let data = null; try{ data = await resp.json(); }catch(e){}
   if(!resp.ok){ const er = new Error((data && data.error) || ('Erro '+resp.status)); er.status = resp.status; throw er; }
+  if((opts.method||'GET')!=='GET') docsIdxAfterWrite(path, opts);
   return data;
 }
 function docsFriendlyError(e){ return (e && e.message) ? e.message : 'Falha ao carregar os documentos.'; }
@@ -2124,8 +2124,35 @@ async function docsListChildren(itemId){
   return j.items || [];
 }
 function docsNorm(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(); }
-/* Busca própria: monta uma vez um índice (nome + caminho) de toda a pasta lendo as subpastas pela listagem, e filtra nele.
-   Não depende do índice de busca da Microsoft (que falha com "Substrate Search"). O índice vale 3 min e é refeito após qualquer alteração ou em "Atualizar". */
+/* Busca própria com índice (nome + caminho) de toda a pasta, montado pela listagem de cada subpasta
+   (a busca da Microsoft falha com "Substrate Search" / devolve vazio nesta conta).
+   - O índice fica guardado no navegador: a busca responde na hora, mesmo logo ao abrir o app.
+   - Ao abrir Documentos, se tiver mais de 30 min, é refeito em segundo plano (a tela não trava).
+   - Exclusão/renomeação pelo app atualizam o índice na hora; qualquer alteração agenda uma releitura em segundo plano.
+   - "Atualizar" também refaz o índice. Alterações feitas direto no OneDrive entram na próxima releitura. */
+const DOCS_IDX_KEY = 'docsIdx1', DOCS_IDX_TTL = 30*60*1000;
+function docsIdxPathOf(it){ const p = (it.parentReference && it.parentReference.path) || ''; return p.replace('/drive/root:/',''); }
+function docsIdxFull(it){ return docsIdxPathOf(it)+'/'+it.name; }
+function docsIdxSave(){
+  try{
+    localStorage.setItem(DOCS_IDX_KEY, JSON.stringify({ root:Docs.indexRoot, at:Docs.indexAt, items:Docs.index.map(function(it){
+      return { id:it.id, name:it.name, folder:it.folder ? { childCount:it.folder.childCount } : undefined, size:it.size,
+        lastModifiedDateTime:it.lastModifiedDateTime,
+        lastModifiedBy:(it.lastModifiedBy && it.lastModifiedBy.user) ? { user:{ displayName:it.lastModifiedBy.user.displayName } } : undefined,
+        webUrl:it.webUrl, parentReference:{ path:it.parentReference && it.parentReference.path } };
+    }) }));
+  }catch(e){}
+}
+function docsIdxLoad(rootId){
+  if(Docs.index && Docs.indexRoot===rootId) return;
+  try{
+    const o = JSON.parse(localStorage.getItem(DOCS_IDX_KEY) || 'null');
+    if(o && o.root===rootId && Array.isArray(o.items)){
+      o.items.forEach(function(it){ it._n = docsNorm(it.name); });
+      Docs.index = o.items; Docs.indexAt = o.at || 0; Docs.indexRoot = rootId;
+    }
+  }catch(e){}
+}
 async function docsBuildIndex(rootId){
   const rootName = (Docs.root && Docs.root.name) || 'Clinica';
   const all = []; let level = [{ id:rootId, path:rootName }], folders = 0;
@@ -2150,17 +2177,51 @@ async function docsBuildIndex(rootId){
   }
   return all;
 }
-async function docsCrawlSearch(rootId, q){
+function docsIdxFilter(q){
   const nq = docsNorm(q);
-  if(!Docs.index || Docs.indexRoot!==rootId || (Date.now()-Docs.indexAt) > 180000){
-    if(!Docs.indexP || Docs.indexRoot!==rootId){
-      Docs.indexRoot = rootId;
-      Docs.indexP = docsBuildIndex(rootId).then(function(a){ Docs.index = a; Docs.indexAt = Date.now(); Docs.indexP = null; return a; },
-                                                function(e){ Docs.indexP = null; throw e; });
+  return (Docs.index || []).filter(function(it){ return it._n.indexOf(nq) >= 0; }).slice(0, 300);
+}
+function docsIdxRefresh(rootId){
+  if(Docs.indexP) return Docs.indexP;
+  Docs.indexRoot = rootId;
+  Docs.indexP = docsBuildIndex(rootId).then(function(a){
+    Docs.index = a; Docs.indexAt = Date.now(); Docs.indexP = null; docsIdxSave();
+    const q = (Docs.search || '').trim();
+    if(Docs.searchMode && q.length>=2 && document.getElementById('docs-tbody')){ Docs.items = docsIdxFilter(q); docsRenderRows(); }
+    if(Docs.indexDirty){ Docs.indexDirty = false; docsIdxSchedule(4000); }
+    return a;
+  }, function(e){ Docs.indexP = null; throw e; });
+  return Docs.indexP;
+}
+function docsIdxSchedule(delay){
+  clearTimeout(Docs.idxTimer);
+  if(Docs.indexP){ Docs.indexDirty = true; return; }
+  Docs.idxTimer = setTimeout(function(){ if(Docs.root) docsIdxRefresh(Docs.root.id).catch(function(){}); }, delay==null ? 4000 : delay);
+}
+function docsIdxAfterWrite(path, opts){
+  try{
+    if(Docs.index){
+      if(opts.method==='DELETE'){
+        const id = decodeURIComponent((path.split('id=')[1]||'').split('&')[0]);
+        const t = Docs.index.find(function(x){ return x.id===id; });
+        if(t){ const full = docsIdxFull(t);
+          Docs.index = Docs.index.filter(function(x){ if(x.id===id) return false; const pp = docsIdxPathOf(x); return !(pp===full || pp.indexOf(full+'/')===0); }); }
+      }else if(opts.method==='PATCH' && opts.body && opts.body.id){
+        const t = Docs.index.find(function(x){ return x.id===opts.body.id; });
+        if(t){ const oldFull = docsIdxFull(t); t.name = opts.body.name; t._n = docsNorm(t.name); const newFull = docsIdxFull(t);
+          Docs.index.forEach(function(x){ const pp = docsIdxPathOf(x);
+            if(pp===oldFull || pp.indexOf(oldFull+'/')===0) x.parentReference = Object.assign({}, x.parentReference, { path:'/drive/root:/'+newFull+pp.slice(oldFull.length) }); }); }
+      }
+      docsIdxSave();
     }
-    await Docs.indexP;
-  }
-  return Docs.index.filter(function(it){ return it._n.indexOf(nq) >= 0; }).slice(0, 300);
+  }catch(e){}
+  docsIdxSchedule(4000);
+}
+async function docsCrawlSearch(rootId, q){
+  docsIdxLoad(rootId);
+  if(!Docs.index || Docs.indexRoot!==rootId) await docsIdxRefresh(rootId);
+  else if((Date.now()-Docs.indexAt) > DOCS_IDX_TTL) docsIdxRefresh(rootId).catch(function(){});
+  return docsIdxFilter(q);
 }
 async function docsSearchItems(itemId, q){
   return docsCrawlSearch(itemId, q);
@@ -2192,6 +2253,7 @@ async function docsUploadFiles(fileList){
     }catch(e){ console.warn('upload falhou', e); fails.push(f.name+' — '+docsFriendlyError(e)); }
   }
   Docs.busy = false; docsStatus('');
+  if(ok) docsIdxSchedule(4000);
   showToast(fails.length ? (ok+' enviado(s), '+fails.length+' com falha: '+fails[0]) : (ok===1 ? 'Arquivo enviado.' : ok+' arquivos enviados.'));
   docsReload();
 }
@@ -2261,6 +2323,8 @@ async function renderDocuments(root, actions){
   }
   docsRenderShell(root, actions);
   docsReload();
+  docsIdxLoad(Docs.root.id);
+  if(!Docs.index || (Date.now()-Docs.indexAt) > DOCS_IDX_TTL) docsIdxRefresh(Docs.root.id).catch(function(){});
 }
 
 function docsRenderShell(root, actions){
@@ -2297,7 +2361,7 @@ function docsRenderShell(root, actions){
     clearTimeout(Docs.searchTimer);
     Docs.searchTimer = setTimeout(docsReload, 400);
   });
-  root.querySelector('#docs-refresh').addEventListener('click', function(){ Docs.index = null; docsReload(); });
+  root.querySelector('#docs-refresh').addEventListener('click', function(){ docsIdxSchedule(0); docsReload(); });
   const od = root.querySelector('#docs-open-od'); if(od) od.addEventListener('click', function(){ window.open(Docs.root.webUrl, '_blank', 'noopener'); });
   root.querySelectorAll('[data-sort]').forEach(function(b){
     b.addEventListener('click', function(){
