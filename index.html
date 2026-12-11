@@ -228,6 +228,25 @@
   .cell-strong{color:var(--ink);font-weight:600;}
   .row-actions{display:flex;gap:4px;justify-content:flex-end;}
 
+  .docs-table .d-fname{overflow-wrap:break-word;word-break:normal;hyphens:none;}
+  @media (max-width:700px){
+    .docs-table, .docs-table tbody{display:block;width:100%;}
+    .docs-table thead{display:block;border-bottom:1px solid var(--border);}
+    .docs-table thead tr{display:flex;gap:2px;padding:4px 8px;}
+    .docs-table thead th{padding:0;border:0;}
+    .docs-table thead th:last-child{display:none;}
+    .docs-table tbody tr{display:grid;grid-template-columns:1fr auto;column-gap:12px;row-gap:2px;padding:12px 14px;border-bottom:1px solid var(--border);}
+    .docs-table tbody tr:last-child{border-bottom:none;}
+    .docs-table tbody td{display:block;padding:0;border:0;min-width:0;}
+    .docs-table td.d-name{grid-column:1 / -1;font-size:15px;color:var(--ink);}
+    .docs-table td.d-date{grid-column:1;font-size:12px;}
+    .docs-table td.d-size{grid-column:2;font-size:12px;text-align:right;white-space:nowrap;align-self:start;}
+    .docs-table td.d-act{grid-column:1 / -1;margin-top:8px;}
+    .docs-table td.d-act .row-actions{justify-content:flex-start;flex-wrap:wrap;}
+    .docs-table td[colspan]{grid-column:1 / -1;}
+    #docs-card .card-body{display:none;}
+  }
+
   .icon-inline{display:inline-flex;vertical-align:-3px;}
   .icon-inline svg{width:16px;height:16px;stroke:var(--accent);fill:none;stroke-width:1.6;}
   .empty{padding:40px 20px;text-align:center;color:var(--muted);}
@@ -2226,7 +2245,7 @@ function docsRenderShell(root, actions){
     + '<div class="card" id="docs-card">'
     + '<div class="card-head"><div class="flex gap8" id="docs-crumbs" style="flex-wrap:wrap;"></div></div>'
     + '<div id="docs-status" class="muted" style="padding:8px 18px;font-size:12px;border-bottom:1px solid var(--border);" hidden></div>'
-    + '<div class="table-wrap"><table><thead><tr>'
+    + '<div class="table-wrap"><table class="docs-table"><thead><tr>'
     + '<th><button class="btn btn-ghost btn-sm" data-sort="name">Nome</button></th>'
     + '<th><button class="btn btn-ghost btn-sm" data-sort="date">Modificado</button></th>'
     + '<th><button class="btn btn-ghost btn-sm" data-sort="size">Tamanho</button></th><th></th>'
@@ -2310,16 +2329,16 @@ function docsRenderRows(){
     const by = it.lastModifiedBy && it.lastModifiedBy.user && it.lastModifiedBy.user.displayName;
     const sub = Docs.searchMode ? docsParentPath(it) : '';
     return '<tr>'
-      + '<td><div class="flex gap8" style="min-width:0;">'
+      + '<td class="d-name"><div class="flex gap8" style="min-width:0;">'
       + '<span style="flex:none;display:inline-flex;'+(isF?'color:var(--accent);':'color:var(--muted);')+'">'+icon(isF?'folder':'file')+'</span>'
       + (isF
-          ? '<a href="#" data-open="'+i+'" style="font-weight:600;word-break:break-word;">'+escapeHtml(it.name)+'</a>'
-          : '<span style="word-break:break-word;">'+escapeHtml(it.name)+'</span>')
+          ? '<a href="#" data-open="'+i+'" class="d-fname" style="font-weight:600;">'+escapeHtml(it.name)+'</a>'
+          : '<span class="d-fname">'+escapeHtml(it.name)+'</span>')
       + (sub ? '<span class="muted" style="font-size:11px;">· '+escapeHtml(sub)+'</span>' : '')
       + '</div></td>'
-      + '<td><div>'+docsFmtDate(it.lastModifiedDateTime)+'</div>'+(by?'<div class="muted" style="font-size:11px;">'+escapeHtml(by)+'</div>':'')+'</td>'
-      + '<td>'+(isF ? (it.folder.childCount!=null ? it.folder.childCount+' item(ns)' : '—') : docsFmtSize(it.size))+'</td>'
-      + '<td><div class="row-actions">'
+      + '<td class="d-date"><div>'+docsFmtDate(it.lastModifiedDateTime)+'</div>'+(by?'<div class="muted" style="font-size:11px;">'+escapeHtml(by)+'</div>':'')+'</td>'
+      + '<td class="d-size">'+(isF ? (it.folder.childCount!=null ? it.folder.childCount+' item(ns)' : '—') : docsFmtSize(it.size))+'</td>'
+      + '<td class="d-act"><div class="row-actions">'
       + (isF ? '' : '<button class="btn btn-ghost btn-sm" data-act="preview" data-i="'+i+'">Ver</button><button class="btn btn-ghost btn-sm" data-act="download" data-i="'+i+'">'+icon('download')+'</button>')
       + (it.webUrl && admin ? '<button class="btn btn-ghost btn-sm" data-act="onedrive" data-i="'+i+'">Abrir no OneDrive</button>' : '')
       + '<button class="btn btn-ghost btn-sm" data-act="rename" data-i="'+i+'">'+icon('edit')+'</button>'
