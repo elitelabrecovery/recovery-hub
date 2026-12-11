@@ -2122,9 +2122,32 @@ async function docsListChildren(itemId){
   const j = await docsApi('/api/list?id='+encodeURIComponent(itemId));
   return j.items || [];
 }
+function docsNorm(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(); }
+/* Busca própria: percorre a pasta e as subpastas pela listagem (não depende do índice de busca da Microsoft, que falha com "Substrate Search"). */
+async function docsCrawlSearch(rootId, q){
+  const nq = docsNorm(q), found = [], rootName = (Docs.root && Docs.root.name) || 'Clinica';
+  const queue = [{ id:rootId, path:rootName }];
+  let visited = 0;
+  async function worker(){
+    while(queue.length && visited < 400 && found.length < 300){
+      const f = queue.shift(); visited++;
+      let items = [];
+      try{ items = await docsListChildren(f.id); }catch(e){ if(e && (e.status===401 || e.status===403)) throw e; continue; }
+      for(const it of items){
+        if(docsNorm(it.name).indexOf(nq) >= 0){
+          it.parentReference = Object.assign({}, it.parentReference, { path:'/drive/root:/'+f.path });
+          found.push(it);
+        }
+        if(it.folder) queue.push({ id:it.id, path:f.path+'/'+it.name });
+      }
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return found;
+}
 async function docsSearchItems(itemId, q){
-  const j = await docsApi('/api/search?q='+encodeURIComponent(q));
-  return j.items || [];
+  /* Sempre busca localmente: a busca do servidor (índice da Microsoft) devolve vazio ou erro nesta conta. */
+  return docsCrawlSearch(itemId, q);
 }
 async function docsUploadOne(parentId, file, onPct){
   if(file.size===0) throw new Error('Arquivos vazios (0 bytes) não podem ser enviados.');
