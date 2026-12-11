@@ -682,6 +682,8 @@ const ICONS = {
   finance:'<path d="M3 17.5 9 11l4 3 8-8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 6h-4.5V10.5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
   ranking:'<path d="M8 20V10.5M14 20V4M20 20v-7M2 20h20" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
   plus:'<path d="M12 5v14M5 12h14" stroke-linecap="round"/>',
+  folder:'<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.2l2 2.2h8.8A1.5 1.5 0 0 1 21 8.7v9.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5Z" stroke-width="1.6" stroke-linejoin="round"/>',
+  upload:'<path d="M12 15.5V4M7 8.5l5-5 5 5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 18.5h15" stroke-width="1.8" stroke-linecap="round"/>',
   search:'<circle cx="10.5" cy="10.5" r="6.5" stroke-width="1.8"/><path d="M20 20l-4.6-4.6" stroke-width="1.8" stroke-linecap="round"/>',
   edit:'<path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-4-4L4 16v4Z" stroke-width="1.5" stroke-linejoin="round"/>',
   trash:'<path d="M4 7h16M9 7V4.8A1.3 1.3 0 0 1 10.3 3.5h3.4A1.3 1.3 0 0 1 15 4.8V7M6 7l1 12.3A2 2 0 0 0 9 21h6a2 2 0 0 0 2-1.7L18 7" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
@@ -1649,6 +1651,7 @@ async function loadTeamUserProfile(user){
         currentTeamUser = { uid:user.uid, ...d };
         if(d.blocked){
           showToast('Seu acesso foi bloqueado por um administrador.');
+          try{ docsClearLocal(); }catch(e){}
           firebaseAuth.signOut();
           setTimeout(function(){ location.reload(); }, 1200);
         }
@@ -1718,6 +1721,7 @@ function renderCurrentUserBox(){
   box.innerHTML = '<div style="overflow:hidden;"><div style="font-weight:700;font-size:12px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="'+escapeHtml(currentTeamUser.name||'')+'">'+escapeHtml(currentTeamUser.name||currentTeamUser.email||'')+'</div><div class="muted" style="font-size:10.5px;">'+roleLabel+'</div></div><button class="btn btn-ghost btn-sm" id="btn-logout" type="button">Sair</button>';
   const btn = document.getElementById('btn-logout');
   if(btn) btn.addEventListener('click', async function(){
+    try{ docsClearLocal(); }catch(e){}
     try{ await firebaseAuth.signOut(); }catch(e){}
     location.reload();
   });
@@ -1922,6 +1926,7 @@ const VIEWS = [
   {id:'assessments', label:'Avaliações', icon:'assess'},
   {id:'clients', label:'Clientes', icon:'clients'},
   {id:'accounts', label:'Contas', icon:'cash'},
+  {id:'documents', label:'Documentos', icon:'folder', adminOnly:true},
   {id:'events', label:'Eventos', icon:'events'},
   {id:'finance', label:'Financeiro', icon:'finance'},
   {id:'ranking', label:'Rankings', icon:'ranking'},
@@ -1956,6 +1961,7 @@ const VIEW_META = {
   assessments:{title:'Avaliações', sub:'Histórico físico e evolução dos clientes'},
   accounts:{title:'Contas', sub:'Saldos bancários cadastrados manualmente (não afeta o Financeiro)'},
   users:{title:'Usuários', sub:'Contas de acesso da equipe, bloqueios e permissões'},
+  documents:{title:'Documentos', sub:'Arquivos da clínica no OneDrive, só para a equipe'},
   events:{title:'Eventos', sub:'Participantes captados em eventos, sem vínculo com o cadastro de clientes'},
 };
 
@@ -1978,6 +1984,368 @@ function renderView(){
   else if(currentView==='accounts') renderAccounts(root,actions);
   else if(currentView==='users') renderUsers(root,actions);
   else if(currentView==='events') renderEvents(root,actions);
+  else if(currentView==='documents') renderDocuments(root,actions);
+}
+
+/* ---------- DOCUMENTOS (pasta "Clinica" do OneDrive, via servidor proxy) ---------- */
+/* Como funciona: o app chama um servidor próprio (Cloudflare Worker, ver DOCS_CONFIG.apiBase) enviando o token do login do app.
+   O servidor confere se a pessoa é da equipe e não está bloqueada, e só então fala com o OneDrive usando a conta do dono da pasta,
+   restrito à pasta da clínica. Ninguém precisa de conta Microsoft. A exclusão só é aceita para admin (validado no servidor).
+   O link de compartilhamento da pasta fica no servidor, não neste arquivo público. */
+const DOCS_CONFIG = {
+  apiBase: 'https://elitelab-docs.elitelabrecovery.workers.dev',   // <<< COLE AQUI o endereço do Worker, ex.: https://elitelab-docs.SEU-USUARIO.workers.dev (sem barra no final)
+  smallMax: 4*1024*1024 - 1,
+  chunk: 320*1024*10   // blocos de 3,2 MB (múltiplo de 320 KiB)
+};
+const Docs = { root:null, stack:[], items:[], search:'', searchMode:false,
+  sortKey:'name', sortDir:1, busy:false, seq:0, el:null, actionsEl:null, searchTimer:null };
+
+function docsIsAdmin(){ return typeof currentTeamUser!=='undefined' && currentTeamUser && currentTeamUser.role==='admin'; }
+function docsSleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+function docsClearLocal(){ Docs.root = null; Docs.stack = []; Docs.items = []; }
+
+async function docsApi(path, opts, attempt){
+  opts = opts || {}; attempt = attempt || 0;
+  const u = firebaseAuth && firebaseAuth.currentUser;
+  if(!u){ const e = new Error('Faça login no app.'); e.status = 401; throw e; }
+  const token = await u.getIdToken();
+  const headers = { Authorization:'Bearer '+token };
+  let body;
+  if(opts.body){ body = JSON.stringify(opts.body); headers['Content-Type'] = 'application/json'; }
+  let resp;
+  try{ resp = await fetch(DOCS_CONFIG.apiBase + path, { method: opts.method || 'GET', headers: headers, body: body }); }
+  catch(e){ const er = new Error('Não foi possível falar com o servidor de documentos. Verifique a internet.'); er.status = 0; throw er; }
+  if((resp.status===429 || resp.status===503) && attempt<2){ await docsSleep(1500); return docsApi(path, opts, attempt+1); }
+  let data = null; try{ data = await resp.json(); }catch(e){}
+  if(!resp.ok){ const er = new Error((data && data.error) || ('Erro '+resp.status)); er.status = resp.status; throw er; }
+  return data;
+}
+function docsFriendlyError(e){ return (e && e.message) ? e.message : 'Falha ao carregar os documentos.'; }
+async function docsLoadRoot(){
+  const r = await docsApi('/api/root');
+  Docs.root = { id:r.id, name:r.name || 'Clinica', webUrl:r.webUrl || '' };
+}
+
+/* ---- utilidades de formatação ---- */
+function docsFmtSize(n){
+  if(n==null) return '—';
+  if(n<1024) return n+' B';
+  if(n<1024*1024) return (n/1024).toFixed(1).replace('.',',')+' KB';
+  if(n<1024*1024*1024) return (n/1024/1024).toFixed(1).replace('.',',')+' MB';
+  return (n/1024/1024/1024).toFixed(2).replace('.',',')+' GB';
+}
+function docsFmtDate(iso){
+  if(!iso) return '—';
+  const d = new Date(iso); if(isNaN(d)) return '—';
+  return d.toLocaleDateString('pt-BR')+' '+d.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'});
+}
+function docsSafeName(n){ return String(n||'').replace(/[\"*:<>?\/\\|]/g,'_').replace(/[. ]+$/,'').slice(0,200) || 'arquivo'; }
+function docsValidName(n){
+  if(!n) return 'Informe um nome.';
+  if(/[\"*:<>?\/\\|]/.test(n)) return 'O nome não pode ter os caracteres  " * : < > ? / \\ |';
+  if(/[. ]$/.test(n)) return 'O nome não pode terminar com ponto ou espaço.';
+  if(n.length>200) return 'Nome muito longo.';
+  return '';
+}
+function docsStatus(msg){
+  const el = document.getElementById('docs-status'); if(!el) return;
+  el.hidden = !msg; el.textContent = msg || '';
+}
+function docsCurrent(){ return Docs.stack[Docs.stack.length-1]; }
+function docsSorted(items){
+  const k = Docs.sortKey, dir = Docs.sortDir;
+  return items.slice().sort(function(a,b){
+    const af = a.folder?0:1, bf = b.folder?0:1;
+    if(af!==bf) return af-bf;
+    let r = 0;
+    if(k==='size') r = (a.size||0)-(b.size||0);
+    else if(k==='date') r = String(a.lastModifiedDateTime||'').localeCompare(String(b.lastModifiedDateTime||''));
+    else r = String(a.name||'').localeCompare(String(b.name||''),'pt-BR',{numeric:true,sensitivity:'base'});
+    return r*dir;
+  });
+}
+function docsParentPath(it){
+  const p = it.parentReference && it.parentReference.path; if(!p || !Docs.root) return '';
+  const after = p.indexOf(':')>=0 ? p.split(':').slice(1).join(':') : p;
+  const i = after.indexOf('/'+Docs.root.name);
+  return i>=0 ? after.slice(i+1) : '';
+}
+
+/* ---- modal de nome (nova pasta / renomear) ---- */
+function docsAskName(title, value, okLabel){
+  return new Promise(function(resolve){
+    let done = false;
+    openModal(
+      '<div class="modal-head"><h3>'+escapeHtml(title)+'</h3><button class="btn btn-ghost icon-btn" data-close-modal>'+icon('close')+'</button></div>'
+      + '<div class="modal-body"><div class="field"><label>Nome</label><input id="docs-name" maxlength="200" value="'+escapeHtml(value||'')+'"/></div>'
+      + '<div id="docs-name-err" class="muted" style="color:var(--bad);font-size:12px;min-height:14px;"></div></div>'
+      + '<div class="modal-foot"><button class="btn" data-close-modal>Cancelar</button><button class="btn btn-primary" id="docs-ok">'+icon('check')+escapeHtml(okLabel)+'</button></div>',
+      function(root){
+        const inp = root.querySelector('#docs-name'), err = root.querySelector('#docs-name-err');
+        inp.focus(); inp.select();
+        const finish = function(){
+          const v = inp.value.trim(), bad = docsValidName(v);
+          if(bad){ err.textContent = bad; return; }
+          if(done) return; done = true; closeModal(); resolve(v);
+        };
+        root.querySelector('#docs-ok').addEventListener('click', finish);
+        inp.addEventListener('keydown', function(e){ if(e.key==='Enter') finish(); });
+        const cancel = function(){ if(!done){ done = true; resolve(null); } };
+        root.querySelectorAll('[data-close-modal]').forEach(function(b){ b.addEventListener('click', cancel); });
+        root.querySelector('#modal-backdrop').addEventListener('click', function(e){ if(e.target.id==='modal-backdrop') cancel(); });
+      }
+    );
+  });
+}
+
+/* ---- operações no OneDrive (via servidor) ---- */
+async function docsListChildren(itemId){
+  const j = await docsApi('/api/list?id='+encodeURIComponent(itemId));
+  return j.items || [];
+}
+async function docsSearchItems(itemId, q){
+  const j = await docsApi('/api/search?q='+encodeURIComponent(q));
+  return j.items || [];
+}
+async function docsUploadOne(parentId, file, onPct){
+  if(file.size===0) throw new Error('Arquivos vazios (0 bytes) não podem ser enviados.');
+  const name = docsSafeName(file.name);
+  const sess = await docsApi('/api/upload-session', { method:'POST', body:{ parentId:parentId, name:name } });
+  let start = 0;
+  while(start < file.size){
+    const end = Math.min(start + DOCS_CONFIG.chunk, file.size);
+    const resp = await fetch(sess.uploadUrl, { method:'PUT', headers:{ 'Content-Range':'bytes '+start+'-'+(end-1)+'/'+file.size }, body:file.slice(start,end) });
+    if(!resp.ok && resp.status!==202) throw new Error('Falha no envio (HTTP '+resp.status+')');
+    start = end; onPct(Math.round(start*100/file.size));
+  }
+}
+async function docsUploadFiles(fileList){
+  const files = Array.prototype.slice.call(fileList || []);
+  if(!files.length) return;
+  if(Docs.searchMode){ showToast('Saia da busca para enviar arquivos para uma pasta.'); return; }
+  if(Docs.busy){ showToast('Aguarde o envio em andamento terminar.'); return; }
+  Docs.busy = true;
+  const cur = docsCurrent(); let ok = 0; const fails = [];
+  for(let i=0;i<files.length;i++){
+    const f = files[i];
+    try{
+      await docsUploadOne(cur.id, f, function(p){ docsStatus('Enviando '+(i+1)+'/'+files.length+': '+f.name+' ('+p+'%)'); });
+      ok++;
+    }catch(e){ console.warn('upload falhou', e); fails.push(f.name+' — '+docsFriendlyError(e)); }
+  }
+  Docs.busy = false; docsStatus('');
+  showToast(fails.length ? (ok+' enviado(s), '+fails.length+' com falha: '+fails[0]) : (ok===1 ? 'Arquivo enviado.' : ok+' arquivos enviados.'));
+  docsReload();
+}
+async function docsDownload(it){
+  try{
+    const j = await docsApi('/api/download?id='+encodeURIComponent(it.id));
+    const u = j && j.url;
+    if(!u) throw new Error('O OneDrive não devolveu o link de download.');
+    const a = document.createElement('a'); a.href = u; a.download = it.name; a.rel = 'noopener';
+    document.body.appendChild(a); a.click(); a.remove();
+  }catch(e){ showToast(docsFriendlyError(e)); }
+}
+async function docsPreview(it){
+  try{
+    const j = await docsApi('/api/thumb?id='+encodeURIComponent(it.id));
+    const u = j && j.url;
+    if(!u){ showToast('Sem pré-visualização para este tipo de arquivo. Use "Abrir no OneDrive".'); return; }
+    openModal(
+      '<div class="modal-head"><h3>'+escapeHtml(it.name)+'</h3><button class="btn btn-ghost icon-btn" data-close-modal>'+icon('close')+'</button></div>'
+      + '<div class="modal-body" style="align-items:center;"><img alt="" src="'+escapeHtml(u)+'" style="max-width:100%;max-height:70vh;border-radius:8px;border:1px solid var(--border);"/></div>'
+      + '<div class="modal-foot"><button class="btn" data-close-modal>Fechar</button></div>', null, {wide:true});
+  }catch(e){ showToast(docsFriendlyError(e)); }
+}
+async function docsNewFolder(){
+  const name = await docsAskName('Nova pasta', '', 'Criar');
+  if(!name) return;
+  try{
+    await docsApi('/api/folder', { method:'POST', body:{ parentId:docsCurrent().id, name:name } });
+    showToast('Pasta criada.'); docsReload();
+  }catch(e){ showToast(docsFriendlyError(e)); }
+}
+async function docsRename(it){
+  const name = await docsAskName('Renomear', it.name, 'Salvar');
+  if(!name || name===it.name) return;
+  try{ await docsApi('/api/rename', { method:'PATCH', body:{ id:it.id, name:name } }); showToast('Renomeado.'); docsReload(); }
+  catch(e){ showToast(e.status===409 ? 'Já existe um item com esse nome.' : docsFriendlyError(e)); }
+}
+async function docsDelete(it){
+  if(!docsIsAdmin()){ showToast('Apenas administradores podem excluir arquivos.'); return; }
+  const what = it.folder ? 'a pasta "'+it.name+'" e tudo que há dentro dela' : 'o arquivo "'+it.name+'"';
+  if(!confirm('Excluir '+what+'? O item vai para a Lixeira do OneDrive do dono da pasta, onde pode ser restaurado por um tempo.')) return;
+  try{ await docsApi('/api/item?id='+encodeURIComponent(it.id), { method:'DELETE' }); showToast('Excluído.'); docsReload(); }
+  catch(e){ showToast(docsFriendlyError(e)); }
+}
+
+/* ---- telas ---- */
+function docsCard(html){ return '<div class="card"><div class="card-body" style="max-width:720px;">'+html+'</div></div>'; }
+
+function docsRenderSetupMissing(root){
+  root.innerHTML = docsCard(
+    '<h3 style="margin-top:0;">Falta configurar o servidor de documentos</h3>'
+    + '<p class="muted" style="font-size:13px;">O menu Documentos está pronto, mas ainda não recebeu o endereço do servidor (Cloudflare Worker). '
+    + 'Depois de publicar o Worker (passo a passo no arquivo LEIA-ME), cole o endereço em <code>DOCS_CONFIG.apiBase</code> no <code>index.html</code> e publique de novo.</p>');
+}
+
+async function renderDocuments(root, actions){
+  const seq = ++Docs.seq;
+  Docs.el = root; Docs.actionsEl = actions; actions.innerHTML = '';
+  const stillHere = function(){ return seq===Docs.seq && currentView==='documents'; };
+  if(!DOCS_CONFIG.apiBase){ docsRenderSetupMissing(root); return; }
+  root.innerHTML = '<div class="card"><div class="card-body muted">Carregando documentos…</div></div>';
+  try{ await docsLoadRoot(); }
+  catch(e){ if(stillHere()) root.innerHTML = docsCard('<p style="color:var(--bad);">'+escapeHtml(docsFriendlyError(e))+'</p><button class="btn" id="docs-retry">Tentar de novo</button>'); if(stillHere()) root.querySelector('#docs-retry').addEventListener('click', renderView); return; }
+  if(!stillHere()) return;
+  if(!Docs.stack.length || Docs.stack[0].id!==Docs.root.id){
+    Docs.stack = [{ id:Docs.root.id, name:Docs.root.name }]; Docs.search = ''; Docs.searchMode = false;
+  }
+  docsRenderShell(root, actions);
+  docsReload();
+}
+
+function docsRenderShell(root, actions){
+  actions.innerHTML =
+      '<button class="btn" id="docs-newfolder">'+icon('folder')+'<span>Nova pasta</span></button>'
+    + '<button class="btn btn-primary" id="docs-upload">'+icon('upload')+'<span>Enviar arquivos</span></button>'
+    + '<input type="file" id="docs-file" multiple hidden/>';
+  actions.querySelector('#docs-newfolder').addEventListener('click', function(){
+    if(Docs.searchMode){ showToast('Saia da busca para criar uma pasta.'); return; } docsNewFolder();
+  });
+  const fileInput = actions.querySelector('#docs-file');
+  actions.querySelector('#docs-upload').addEventListener('click', function(){ fileInput.click(); });
+  fileInput.addEventListener('change', function(){ const fl = fileInput.files; docsUploadFiles(fl).then(function(){ fileInput.value=''; }); });
+
+  root.innerHTML =
+      '<div class="filter-bar"><div class="search-input" style="max-width:340px;">'+icon('search')
+    + '<input id="docs-search" type="search" autocomplete="off" placeholder="Buscar nesta pasta e subpastas" value="'+escapeHtml(Docs.search)+'"/></div>'
+    + '<button class="btn btn-ghost btn-sm" id="docs-refresh">Atualizar</button>'
+    + (Docs.root && Docs.root.webUrl && docsIsAdmin() ? '<button class="btn btn-ghost btn-sm" id="docs-open-od">Abrir pasta no OneDrive</button>' : '')
+    + '</div>'
+    + '<div class="card" id="docs-card">'
+    + '<div class="card-head"><div class="flex gap8" id="docs-crumbs" style="flex-wrap:wrap;"></div></div>'
+    + '<div id="docs-status" class="muted" style="padding:8px 18px;font-size:12px;border-bottom:1px solid var(--border);" hidden></div>'
+    + '<div class="table-wrap"><table><thead><tr>'
+    + '<th><button class="btn btn-ghost btn-sm" data-sort="name">Nome</button></th>'
+    + '<th><button class="btn btn-ghost btn-sm" data-sort="date">Modificado</button></th>'
+    + '<th><button class="btn btn-ghost btn-sm" data-sort="size">Tamanho</button></th><th></th>'
+    + '</tr></thead><tbody id="docs-tbody"><tr><td colspan="4" class="muted">Carregando…</td></tr></tbody></table></div>'
+    + '<div class="card-body muted" style="font-size:11.5px;">Dica: arraste arquivos para cá para enviar para a pasta aberta.'
+    + (docsIsAdmin() ? '' : ' Exclusão de arquivos é permitida apenas a administradores.')+'</div></div>';
+
+  root.querySelector('#docs-search').addEventListener('input', function(e){
+    Docs.search = e.target.value;
+    clearTimeout(Docs.searchTimer);
+    Docs.searchTimer = setTimeout(docsReload, 400);
+  });
+  root.querySelector('#docs-refresh').addEventListener('click', docsReload);
+  const od = root.querySelector('#docs-open-od'); if(od) od.addEventListener('click', function(){ window.open(Docs.root.webUrl, '_blank', 'noopener'); });
+  root.querySelectorAll('[data-sort]').forEach(function(b){
+    b.addEventListener('click', function(){
+      const k = b.dataset.sort;
+      if(Docs.sortKey===k) Docs.sortDir = -Docs.sortDir; else { Docs.sortKey = k; Docs.sortDir = 1; }
+      docsRenderRows();
+    });
+  });
+  const card = root.querySelector('#docs-card');
+  card.addEventListener('dragover', function(e){ e.preventDefault(); card.style.outline = '2px dashed var(--accent)'; });
+  card.addEventListener('dragleave', function(){ card.style.outline = ''; });
+  card.addEventListener('drop', function(e){
+    e.preventDefault(); card.style.outline = '';
+    if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) docsUploadFiles(e.dataTransfer.files);
+  });
+  docsRenderCrumbs();
+}
+
+function docsRenderCrumbs(){
+  const el = document.getElementById('docs-crumbs'); if(!el) return;
+  if(Docs.searchMode){
+    el.innerHTML = '<span class="badge muted">Resultados da busca por "'+escapeHtml(Docs.search.trim())+'"</span>';
+    return;
+  }
+  el.innerHTML = Docs.stack.map(function(c,i){
+    const last = i===Docs.stack.length-1;
+    return (i? '<span class="muted">›</span>' : '')
+      + '<button class="btn btn-ghost btn-sm" data-crumb="'+i+'"'+(last?' style="font-weight:700;"':'')+'>'+(i===0?icon('folder'):'')+escapeHtml(c.name)+'</button>';
+  }).join('');
+  el.querySelectorAll('[data-crumb]').forEach(function(b){
+    b.addEventListener('click', function(){
+      Docs.stack = Docs.stack.slice(0, Number(b.dataset.crumb)+1); Docs.search = '';
+      const si = document.getElementById('docs-search'); if(si) si.value = '';
+      docsReload();
+    });
+  });
+}
+
+async function docsReload(){
+  const seq = Docs.seq;
+  const tbody = document.getElementById('docs-tbody'); if(!tbody) return;
+  const q = Docs.search.trim();
+  Docs.searchMode = q.length>=2;
+  docsRenderCrumbs();
+  tbody.innerHTML = '<tr><td colspan="4" class="muted">Carregando…</td></tr>';
+  try{
+    const items = Docs.searchMode ? await docsSearchItems(Docs.stack[0].id, q) : await docsListChildren(docsCurrent().id);
+    if(seq!==Docs.seq || !document.getElementById('docs-tbody')) return;
+    if(Docs.searchMode && (Docs.search.trim()!==q)) return;
+    Docs.items = items; docsRenderRows();
+  }catch(e){
+    if(seq!==Docs.seq || !document.getElementById('docs-tbody')) return;
+    console.warn('docs list', e);
+    tbody.innerHTML = '<tr><td colspan="4" style="color:var(--bad);">'+escapeHtml(docsFriendlyError(e))+'</td></tr>';
+  }
+}
+
+function docsRenderRows(){
+  const tbody = document.getElementById('docs-tbody'); if(!tbody) return;
+  const list = docsSorted(Docs.items);
+  if(!list.length){
+    tbody.innerHTML = '<tr><td colspan="4"><div class="empty">'+icon('folder')+'<p>'+(Docs.searchMode?'Nada encontrado para essa busca.':'Esta pasta está vazia. Envie arquivos ou crie uma pasta.')+'</p></div></td></tr>';
+    return;
+  }
+  const admin = docsIsAdmin();
+  tbody.innerHTML = list.map(function(it, i){
+    const isF = !!it.folder;
+    const by = it.lastModifiedBy && it.lastModifiedBy.user && it.lastModifiedBy.user.displayName;
+    const sub = Docs.searchMode ? docsParentPath(it) : '';
+    return '<tr>'
+      + '<td><div class="flex gap8" style="min-width:0;">'
+      + '<span style="flex:none;display:inline-flex;'+(isF?'color:var(--accent);':'color:var(--muted);')+'">'+icon(isF?'folder':'file')+'</span>'
+      + (isF
+          ? '<a href="#" data-open="'+i+'" style="font-weight:600;word-break:break-word;">'+escapeHtml(it.name)+'</a>'
+          : '<span style="word-break:break-word;">'+escapeHtml(it.name)+'</span>')
+      + (sub ? '<span class="muted" style="font-size:11px;">· '+escapeHtml(sub)+'</span>' : '')
+      + '</div></td>'
+      + '<td><div>'+docsFmtDate(it.lastModifiedDateTime)+'</div>'+(by?'<div class="muted" style="font-size:11px;">'+escapeHtml(by)+'</div>':'')+'</td>'
+      + '<td>'+(isF ? (it.folder.childCount!=null ? it.folder.childCount+' item(ns)' : '—') : docsFmtSize(it.size))+'</td>'
+      + '<td><div class="row-actions">'
+      + (isF ? '' : '<button class="btn btn-ghost btn-sm" data-act="preview" data-i="'+i+'">Ver</button><button class="btn btn-ghost btn-sm" data-act="download" data-i="'+i+'">'+icon('download')+'</button>')
+      + (it.webUrl && admin ? '<button class="btn btn-ghost btn-sm" data-act="onedrive" data-i="'+i+'">Abrir no OneDrive</button>' : '')
+      + '<button class="btn btn-ghost btn-sm" data-act="rename" data-i="'+i+'">'+icon('edit')+'</button>'
+      + (admin ? '<button class="btn btn-ghost btn-sm btn-danger" data-act="delete" data-i="'+i+'">'+icon('trash')+'</button>' : '')
+      + '</div></td></tr>';
+  }).join('');
+  tbody.querySelectorAll('[data-open]').forEach(function(a){
+    a.addEventListener('click', function(e){
+      e.preventDefault();
+      const it = list[Number(a.dataset.open)];
+      if(Docs.searchMode){ Docs.stack = [Docs.stack[0], { id:it.id, name:it.name }]; }
+      else Docs.stack.push({ id:it.id, name:it.name });
+      Docs.search = ''; const si = document.getElementById('docs-search'); if(si) si.value = '';
+      docsReload();
+    });
+  });
+  tbody.querySelectorAll('[data-act]').forEach(function(b){
+    b.addEventListener('click', function(){
+      const it = list[Number(b.dataset.i)], act = b.dataset.act;
+      if(act==='preview') docsPreview(it);
+      else if(act==='download') docsDownload(it);
+      else if(act==='onedrive') window.open(it.webUrl, '_blank', 'noopener');
+      else if(act==='rename') docsRename(it);
+      else if(act==='delete') docsDelete(it);
+    });
+  });
 }
 
 /* ---------- MODAL HELPERS ---------- */
