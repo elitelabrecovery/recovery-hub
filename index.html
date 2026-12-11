@@ -2016,12 +2016,12 @@ const DOCS_CONFIG = {
   smallMax: 4*1024*1024 - 1,
   chunk: 320*1024*10   // blocos de 3,2 MB (múltiplo de 320 KiB)
 };
-const Docs = { root:null, stack:[], items:[], search:'', searchMode:false,
+const Docs = { index:null, indexAt:0, indexRoot:null, indexP:null, root:null, stack:[], items:[], search:'', searchMode:false,
   sortKey:'name', sortDir:1, busy:false, seq:0, el:null, actionsEl:null, searchTimer:null };
 
 function docsIsAdmin(){ return typeof currentTeamUser!=='undefined' && currentTeamUser && currentTeamUser.role==='admin'; }
 function docsSleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
-function docsClearLocal(){ Docs.root = null; Docs.stack = []; Docs.items = []; }
+function docsClearLocal(){ Docs.index = null; Docs.root = null; Docs.stack = []; Docs.items = []; }
 
 async function docsApi(path, opts, attempt){
   opts = opts || {}; attempt = attempt || 0;
@@ -2031,6 +2031,7 @@ async function docsApi(path, opts, attempt){
   const headers = { Authorization:'Bearer '+token };
   let body;
   if(opts.body){ body = JSON.stringify(opts.body); headers['Content-Type'] = 'application/json'; }
+  if((opts.method||'GET')!=='GET'){ Docs.index = null; }
   let resp;
   try{ resp = await fetch(DOCS_CONFIG.apiBase + path, { method: opts.method || 'GET', headers: headers, body: body }); }
   catch(e){ const er = new Error('Não foi possível falar com o servidor de documentos. Verifique a internet.'); er.status = 0; throw er; }
@@ -2123,30 +2124,45 @@ async function docsListChildren(itemId){
   return j.items || [];
 }
 function docsNorm(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(); }
-/* Busca própria: percorre a pasta e as subpastas pela listagem (não depende do índice de busca da Microsoft, que falha com "Substrate Search"). */
-async function docsCrawlSearch(rootId, q){
-  const nq = docsNorm(q), found = [], rootName = (Docs.root && Docs.root.name) || 'Clinica';
-  const queue = [{ id:rootId, path:rootName }];
-  let visited = 0;
-  async function worker(){
-    while(queue.length && visited < 400 && found.length < 300){
-      const f = queue.shift(); visited++;
-      let items = [];
-      try{ items = await docsListChildren(f.id); }catch(e){ if(e && (e.status===401 || e.status===403)) throw e; continue; }
-      for(const it of items){
-        if(docsNorm(it.name).indexOf(nq) >= 0){
+/* Busca própria: monta uma vez um índice (nome + caminho) de toda a pasta lendo as subpastas pela listagem, e filtra nele.
+   Não depende do índice de busca da Microsoft (que falha com "Substrate Search"). O índice vale 3 min e é refeito após qualquer alteração ou em "Atualizar". */
+async function docsBuildIndex(rootId){
+  const rootName = (Docs.root && Docs.root.name) || 'Clinica';
+  const all = []; let level = [{ id:rootId, path:rootName }], folders = 0;
+  while(level.length && folders < 600){
+    const next = [];
+    for(let i=0; i<level.length; i+=8){
+      await Promise.all(level.slice(i, i+8).map(async function(f){
+        let items = [];
+        try{ items = await docsListChildren(f.id); }catch(e){ if(e && (e.status===401 || e.status===403)) throw e; return; }
+        folders++;
+        for(const it of items){
           it.parentReference = Object.assign({}, it.parentReference, { path:'/drive/root:/'+f.path });
-          found.push(it);
+          it._n = docsNorm(it.name);
+          all.push(it);
+          if(it.folder) next.push({ id:it.id, path:f.path+'/'+it.name });
         }
-        if(it.folder) queue.push({ id:it.id, path:f.path+'/'+it.name });
-      }
+      }));
+      const c = document.getElementById('docs-index-progress');
+      if(c) c.textContent = 'Indexando pastas… ' + folders + ' lidas';
     }
+    level = next;
   }
-  await Promise.all([worker(), worker(), worker(), worker()]);
-  return found;
+  return all;
+}
+async function docsCrawlSearch(rootId, q){
+  const nq = docsNorm(q);
+  if(!Docs.index || Docs.indexRoot!==rootId || (Date.now()-Docs.indexAt) > 180000){
+    if(!Docs.indexP || Docs.indexRoot!==rootId){
+      Docs.indexRoot = rootId;
+      Docs.indexP = docsBuildIndex(rootId).then(function(a){ Docs.index = a; Docs.indexAt = Date.now(); Docs.indexP = null; return a; },
+                                                function(e){ Docs.indexP = null; throw e; });
+    }
+    await Docs.indexP;
+  }
+  return Docs.index.filter(function(it){ return it._n.indexOf(nq) >= 0; }).slice(0, 300);
 }
 async function docsSearchItems(itemId, q){
-  /* Sempre busca localmente: a busca do servidor (índice da Microsoft) devolve vazio ou erro nesta conta. */
   return docsCrawlSearch(itemId, q);
 }
 async function docsUploadOne(parentId, file, onPct){
@@ -2281,7 +2297,7 @@ function docsRenderShell(root, actions){
     clearTimeout(Docs.searchTimer);
     Docs.searchTimer = setTimeout(docsReload, 400);
   });
-  root.querySelector('#docs-refresh').addEventListener('click', docsReload);
+  root.querySelector('#docs-refresh').addEventListener('click', function(){ Docs.index = null; docsReload(); });
   const od = root.querySelector('#docs-open-od'); if(od) od.addEventListener('click', function(){ window.open(Docs.root.webUrl, '_blank', 'noopener'); });
   root.querySelectorAll('[data-sort]').forEach(function(b){
     b.addEventListener('click', function(){
@@ -2326,7 +2342,7 @@ async function docsReload(){
   const q = Docs.search.trim();
   Docs.searchMode = q.length>=2;
   docsRenderCrumbs();
-  tbody.innerHTML = '<tr><td colspan="4" class="muted">Carregando…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="4" class="muted"><span id="docs-index-progress">'+(Docs.searchMode && !Docs.index ? 'Indexando pastas… (só na primeira busca)' : 'Carregando…')+'</span></td></tr>';
   try{
     const items = Docs.searchMode ? await docsSearchItems(Docs.stack[0].id, q) : await docsListChildren(docsCurrent().id);
     if(seq!==Docs.seq || !document.getElementById('docs-tbody')) return;
